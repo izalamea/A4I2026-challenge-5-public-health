@@ -348,6 +348,10 @@
       S.parking[resp.geo_id] = resp;
       if (S.selected === resp.geo_id) renderDetail();
       renderReport();
+    } else if (name === "equity_audit" && Array.isArray(resp.comparison)) {
+      const rows = resp.comparison;
+      S.audit = { plan: rows.find((r) => r.grp === "plan") || null, county: rows.find((r) => r.grp === "county") || null, vs: resp.vs_previous_plan || null };
+      renderDashboard();
     } else if (name === "record_audit" && resp.verdict) {
       const ok = resp.verdict === "approved";
       addStep(turn, author, ok ? `<span class="ok">approved the plan</span>` : `<span class="rej">sent the plan back</span>`);
@@ -574,7 +578,7 @@
   async function runPlan() {
     if (S.running) return;
     S.running = true; S.planning = true; S.planFailed = false; S.planStatus = "Starting…";
-    S.plan = null; S.run = null; S.sitesText = ""; S.parking = {};
+    S.plan = null; S.run = null; S.sitesText = ""; S.parking = {}; S.audit = null;
     renderReport(); renderList();
     planT0 = Date.now(); clearInterval(planTick); planTick = setInterval(paintPlanBtn, 1000);
     paintPlanBtn();
@@ -739,8 +743,309 @@
     wireDownloads(el);
   }
 
+  // ------------------------------------------------------------------ dashboard (accountability)
+  // Everything here is computed from data the page already holds: the tract snapshot, the nurse's field
+  // reports, and the equity audit the auditor ran on the current plan. Nothing is made up or projected.
+  const wmean = (rows, key) => {
+    let s = 0, w = 0;
+    rows.forEach((t) => { const v = num(t[key]), p = num(t.total_pop); if (v !== null && p) { s += v * p; w += p; } });
+    return w ? s / w : null;
+  };
+  const sum = (rows, key) => rows.reduce((a, t) => a + (num(t[key]) || 0), 0);
+  const pctS = (v, d = 1) => (v === null || v === undefined ? "–" : `${Number(v).toFixed(d)}%`);
+
+  let qCache = { all: null, cuts: null };
+  function needQuartile(g) {
+    if (qCache.all !== S.all) {
+      const v = S.all.map((t) => num(t.van_score)).filter((x) => x !== null).sort((a, b) => a - b);
+      const at = (p) => v[Math.min(v.length - 1, Math.floor(v.length * p))];
+      qCache = { all: S.all, cuts: v.length ? [at(0.25), at(0.5), at(0.75)] : null };
+    }
+    if (!qCache.cuts) return null;
+    const t = S.tracts[g]; const s = t && num(t.van_score);
+    if (s === null || s === undefined) return null;
+    const [c1, c2, c3] = qCache.cuts;
+    return s >= c3 ? 4 : s >= c2 ? 3 : s >= c1 ? 2 : 1;
+  }
+
+  // Rows of "this group vs the county", with a parity ratio. scale: the widest value, so bars share one axis.
+  function cmpRows(items, aName, bName) {
+    const max = Math.max(1, ...items.flatMap((i) => [i.a, i.b].filter((x) => x !== null && x !== undefined)));
+    return `<div class="db-legend"><span><i class="k a"></i>${esc(aName)}</span><span><i class="k b"></i>${esc(bName)}</span><span class="db-par">1.0× = same as the county</span></div>` +
+      items.map((i) => {
+        const r = i.a !== null && i.b ? i.a / i.b : null;
+        const cls = r === null ? "" : r >= 1.1 ? "over" : r <= 0.9 ? "under" : "par";
+        const w = (v) => (v === null || v === undefined ? 0 : Math.max(1.5, (v / max) * 100));
+        return `<div class="db-cmp"><div class="db-cmp-l">${esc(i.label)}</div>
+          <div class="db-cmp-bars"><div class="db-bar a" style="width:${w(i.a)}%"><span>${pctS(i.a)}</span></div>
+          <div class="db-bar b" style="width:${w(i.b)}%"><span>${pctS(i.b)}</span></div></div>
+          <div class="db-ratio ${cls}">${r === null ? "–" : `${r.toFixed(2)}×`}</div></div>`;
+      }).join("");
+  }
+
+  const monthKey = (d) => String(d || "").slice(0, 7);
+  const monthLabel = (k) => { const [y, m] = k.split("-"); return new Date(Number(y), Number(m) - 1, 1).toLocaleDateString(undefined, { month: "short", year: "2-digit" }); };
+
+  // Everything the dashboard shows, computed once from the page's own data.
+  function dashData() {
+    const county = S.all || [];
+    const reports = (S.reports || []).filter((r) => r.visit_date).slice().sort((a, b) => String(a.visit_date).localeCompare(String(b.visit_date)));
+    const D = { county, reports, n: reports.length };
+    const seen = reports.map((r) => num(r.patients_seen)).filter((x) => x !== null);
+    D.withCount = seen.length;
+    D.patients = seen.reduce((a, b) => a + b, 0);
+    D.avg = seen.length ? D.patients / seen.length : null;
+    D.first = D.n ? String(reports[0].visit_date).slice(0, 10) : null;
+    D.last = D.n ? String(reports[D.n - 1].visit_date).slice(0, 10) : null;
+
+    D.located = reports.filter((r) => r.geo_id && String(r.geo_id).startsWith(C.fips) && S.tracts[r.geo_id]);
+    const visitCount = {}, patientsBy = {};
+    D.located.forEach((r) => { visitCount[r.geo_id] = (visitCount[r.geo_id] || 0) + 1; patientsBy[r.geo_id] = (patientsBy[r.geo_id] || 0) + (num(r.patients_seen) || 0); });
+    D.visitCount = visitCount; D.patientsBy = patientsBy;
+    D.tractIds = Object.keys(visitCount);
+    D.visited = D.tractIds.map((g) => S.tracts[g]);
+    D.repeat = D.tractIds.filter((g) => visitCount[g] > 1).length;
+    D.zips = new Set(D.visited.map((t) => t.zip).filter(Boolean)).size;
+
+    D.q = [0, 0, 0, 0, 0]; D.qp = [0, 0, 0, 0, 0];
+    D.located.forEach((r) => { const k = needQuartile(r.geo_id); if (k) { D.q[k] += 1; D.qp[k] += num(r.patients_seen) || 0; } });
+    D.locN = D.q[1] + D.q[2] + D.q[3] + D.q[4];
+    D.topHalf = D.locN ? ((D.q[3] + D.q[4]) / D.locN) * 100 : null;
+    D.topQ = D.locN ? (D.q[4] / D.locN) * 100 : null;
+    D.meanNeedCounty = county.length ? sum(county, "van_score") / county.length : null;
+    D.meanNeedVisited = D.locN ? D.located.reduce((a, r) => a + (num(S.tracts[r.geo_id].van_score) || 0), 0) / D.located.length : null;
+
+    D.tractsTotal = county.length;
+    D.popTotal = sum(county, "total_pop"); D.popReached = sum(D.visited, "total_pop");
+    D.uninsTotal = sum(county, "approx_uninsured_people"); D.uninsReached = sum(D.visited, "approx_uninsured_people");
+    D.byQ = [0, 1, 2, 3, 4].map(() => ({ total: 0, reached: 0 }));
+    county.forEach((t) => { const k = needQuartile(t.geo_id); if (k) { D.byQ[k].total += 1; if (visitCount[t.geo_id]) D.byQ[k].reached += 1; } });
+    D.gaps = county.filter((t) => needQuartile(t.geo_id) === 4 && !visitCount[t.geo_id]).sort((a, b) => num(b.van_score) - num(a.van_score)).slice(0, 8);
+
+    const keys = [["pct_uninsured"], ["pct_no_vehicle"], ["pct_age_65_plus"]];
+    const ratios = keys.map(([k]) => { const a = wmean(D.visited, k), b = wmean(county, k); return a !== null && b ? a / b : null; }).filter((x) => x !== null);
+    D.barrierIndex = ratios.length ? ratios.reduce((a, b) => a + b, 0) / ratios.length : null;
+
+    const m = {}; const seenT = new Set();
+    reports.forEach((r) => {
+      const k = monthKey(r.visit_date); if (!k) return;
+      const row = (m[k] = m[k] || { k, visits: 0, patients: 0, newTracts: 0 });
+      row.visits += 1; row.patients += num(r.patients_seen) || 0;
+      if (r.geo_id && S.tracts[r.geo_id] && !seenT.has(r.geo_id)) { seenT.add(r.geo_id); row.newTracts += 1; }
+    });
+    const w = reports.filter((r) => String(r.worked || "").trim());
+    D.workedN = w.length; D.workedYes = w.filter((r) => /^y/i.test(r.worked)).length;
+    D.workedPartly = w.filter((r) => /^p/i.test(r.worked)).length; D.workedNo = w.filter((r) => /^n/i.test(r.worked)).length;
+    D.avoid = reports.filter((r) => r.avoid_site).length;
+    const avgOf = (rows) => { const v = rows.map((r) => num(r.patients_seen)).filter((x) => x !== null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+    D.avgWorked = avgOf(w.filter((r) => /^y/i.test(r.worked))); D.avgNot = avgOf(w.filter((r) => /^n/i.test(r.worked)));
+    const sites = {};
+    reports.forEach((r) => { const k = String(r.site_name || "").trim(); if (!k) return; const s = (sites[k] = sites[k] || { name: k, visits: 0, patients: 0, last: null, worked: "" }); s.visits += 1; s.patients += num(r.patients_seen) || 0; s.last = r.visit_date; s.worked = r.worked || s.worked; s.avoid = s.avoid || r.avoid_site; });
+    D.sites = Object.values(sites).sort((a, b) => b.patients - a.patients);
+    D.notes = reports.slice().reverse().filter((r) => String(r.unmet_needs || r.access_problems || "").trim()).slice(0, 6);
+    D.months = Object.values(m).sort((a, b) => a.k.localeCompare(b.k));
+    let cum = 0, cumP = 0; D.months.forEach((row) => { cum += row.newTracts; cumP += row.patients; row.cumTracts = cum; row.cumPatients = cumP; });
+    const L = D.months[D.months.length - 1], P = D.months[D.months.length - 2];
+    D.growth = L && P && P.patients > 0 ? ((L.patients - P.patients) / P.patients) * 100 : null;
+    D.growthMonths = [P, L];
+    return D;
+  }
+
+  function dashSummary(D) {
+    const out = [];
+    if (D.n) {
+      out.push(`From ${fmtDate(D.first)} to ${fmtDate(D.last)} the mobile clinic made ${fmtInt(D.n)} visit${D.n === 1 ? "" : "s"} in ${C.name}${D.withCount ? ` and reported ${fmtInt(D.patients)} people served (${D.avg.toFixed(0)} per visit)` : ""}.`);
+      if (D.tractIds.length) out.push(`It reached ${fmtInt(D.tractIds.length)} neighborhood${D.tractIds.length === 1 ? "" : "s"}: ${pctS((D.tractIds.length / (D.tractsTotal || 1)) * 100)} of the county's census tracts, home to ${pctS((D.popReached / (D.popTotal || 1)) * 100)} of residents, across ${D.zips} ZIP code${D.zips === 1 ? "" : "s"}.`);
+      if (D.topHalf !== null) out.push(`${D.topHalf.toFixed(0)}% of visits were in the highest-need half of neighborhoods and ${D.topQ.toFixed(0)}% in the highest-need quarter (an even spread would be 50% and 25%).`);
+      if (D.barrierIndex !== null) out.push(`The neighborhoods visited carry ${D.barrierIndex.toFixed(2)}× the county's average burden of uninsured adults, households without a car and residents aged 65+.`);
+      const vv = S.vAudit && (S.vAudit.comparison || []).find((r) => r.grp === "visited"), vc = S.vAudit && (S.vAudit.comparison || []).find((r) => r.grp === "county");
+      if (vv && vc && num(vv.pct_black) !== null) out.push(`By neighborhood, the visits reached areas that are ${num(vv.pct_black).toFixed(0)}% Black, ${num(vv.pct_hispanic).toFixed(0)}% Hispanic and ${num(vv.pct_white).toFixed(0)}% White, against ${num(vc.pct_black).toFixed(0)}%, ${num(vc.pct_hispanic).toFixed(0)}% and ${num(vc.pct_white).toFixed(0)}% county-wide.`);
+      if (D.workedN) out.push(`${D.workedYes} of ${D.workedN} visits were rated as a spot that worked well${D.avoid ? `, and ${D.avoid} site${D.avoid === 1 ? " was" : "s were"} marked to avoid` : ""}.`);
+    } else out.push(`No field reports have been logged for ${C.name} yet, so there is no record of visits to report on.`);
+    return out;
+  }
+
+  function colChart(rows, valueKey, fmtv) {
+    if (!rows.length) return `<p class="db-empty">No dated visits yet.</p>`;
+    const max = Math.max(1, ...rows.map((r) => r[valueKey]));
+    return `<div class="db-spark">${rows.map((r) => `<div class="db-col" title="${esc(monthLabel(r.k))}: ${fmtv ? fmtv(r[valueKey]) : r[valueKey]}"><div class="db-colv">${fmtv ? fmtv(r[valueKey]) : r[valueKey]}</div><div class="db-colbar" style="height:${Math.max(4, (r[valueKey] / max) * 100)}%"></div><div class="db-colx">${esc(monthLabel(r.k))}</div></div>`).join("")}</div>`;
+  }
+
+  function renderDashboard() {
+    const el = $("dash-body"); if (!el) return;
+    if (document.querySelector(".layout").dataset.view !== "dashboard") return;
+    if (S.reportsState === "loading" || S.allState === "loading") {
+      el.innerHTML = `<div class="db-loading"><div class="spinner"></div><h3>Loading the program record</h3><p>Reading field reports and neighborhood data\u2026</p>
+        <div class="db-skel"><i></i><i></i><i></i><i></i><i></i><i></i></div></div>`;
+      return;
+    }
+    const D = dashData();
+    const county = D.county;
+    const hasVisits = D.n > 0;
+    const dash = "–";
+
+    // ---- the five claims, each with its headline number
+    const pillars = [
+      { id: "reach", name: "Reaching people", big: hasVisits && D.withCount ? fmtInt(D.patients) : dash, unit: "people served", line: hasVisits ? `${fmtInt(D.n)} visit${D.n === 1 ? "" : "s"} · ${D.avg ? D.avg.toFixed(0) : dash} per visit` : "no visits logged yet" },
+      { id: "targeting", name: "Going where need is", big: D.topHalf === null ? dash : pctS(D.topHalf, 0), unit: "of visits in the highest-need half", line: D.topHalf === null ? "" : `${(D.topHalf / 50).toFixed(1)}× an even spread` },
+      { id: "equity", name: "Equitable", big: D.barrierIndex === null ? dash : `${D.barrierIndex.toFixed(2)}×`, unit: "county-average burden in neighborhoods visited", line: "uninsured, no car, 65+" },
+      { id: "coverage", name: "Covering areas", big: hasVisits && D.tractIds.length ? pctS((D.tractIds.length / (D.tractsTotal || 1)) * 100) : dash, unit: "of the county's neighborhoods", line: D.byQ[4].total ? `${D.byQ[4].reached} of ${D.byQ[4].total} highest-need tracts` : "" },
+      { id: "effective", name: "Effective", big: D.workedN ? pctS((D.workedYes / D.workedN) * 100, 0) : dash, unit: "of sites worked well", line: D.workedN ? `${D.workedYes} yes \u00b7 ${D.workedPartly} partly \u00b7 ${D.workedNo} no` : "" },
+      { id: "growth", name: "Growing", big: D.months.length ? `${D.months.length}` : dash, unit: `month${D.months.length === 1 ? "" : "s"} with visits`, line: D.months.length ? `${fmtInt(D.tractIds.length)} neighborhoods so far${D.growth !== null ? ` \u00b7 latest month ${D.growth >= 0 ? "+" : ""}${D.growth.toFixed(0)}% people` : ""}` : "" },
+    ];
+    const pillarHtml = pillars.map((p) => `<a class="db-pill" href="#db-${p.id}" data-jump="db-${p.id}"><div class="db-pn">${esc(p.name)}</div><div class="db-pv">${p.big}</div><div class="db-pu">${esc(p.unit)}</div>${p.line ? `<div class="db-pl">${esc(p.line)}</div>` : ""}</a>`).join("");
+
+    // ---- case summary
+    const sentences = dashSummary(D);
+    const summaryHtml = `<p>${sentences.map(esc).join(" ")}</p>`;
+
+    // ---- 1 reach
+    const topTracts = D.tractIds.slice().sort((a, b) => D.patientsBy[b] - D.patientsBy[a]).slice(0, 8);
+    const maxP = Math.max(1, ...topTracts.map((g) => D.patientsBy[g]));
+    const reachHtml = hasVisits ? `<div class="db-two"><div class="db-stats">
+        <div><b>${fmtInt(D.patients)}</b><span>people served</span></div><div><b>${fmtInt(D.n)}</b><span>visits</span></div>
+        <div><b>${fmtInt(D.tractIds.length)}</b><span>neighborhoods</span></div><div><b>${fmtInt(D.zips)}</b><span>ZIP codes</span></div>
+        <div><b>${fmtInt(D.repeat)}</b><span>returned to</span></div><div><b>${D.uninsReached ? fmtInt(D.uninsReached) : dash}</b><span>uninsured adults live in these neighborhoods</span></div></div>
+      <div><h4>People served by neighborhood</h4>${topTracts.map((g) => `<div class="db-hb" data-geo="${esc(g)}"><span class="db-hbl">${esc(tractLabel(g))}</span><div class="db-hbt"><i style="width:${(D.patientsBy[g] / maxP) * 100}%"></i></div><span class="db-hbv">${fmtInt(D.patientsBy[g])}</span></div>`).join("")}</div></div>` : `<p class="db-empty">Log visits with the field reporter to start the record. ${hasVisits ? "" : "Everything below that depends on visits fills in as reports arrive."}</p>`;
+
+    // ---- 2 targeting
+    const qLabels = { 4: "Highest need", 3: "High", 2: "Moderate", 1: "Lowest need" };
+    const qMax = Math.max(25, ...[1, 2, 3, 4].map((k) => (D.locN ? (D.q[k] / D.locN) * 100 : 0)));
+    const targetingHtml = D.locN ? [4, 3, 2, 1].map((k) => {
+      const share = (D.q[k] / D.locN) * 100;
+      return `<div class="db-need"><div class="db-need-l">${qLabels[k]}</div>
+        <div class="db-need-track"><div class="db-need-fill" style="width:${(share / qMax) * 100}%"></div><i class="db-need-par" style="left:${(25 / qMax) * 100}%"></i></div>
+        <div class="db-need-v">${share.toFixed(0)}%<small>${fmtInt(D.q[k])} visits · ${fmtInt(D.qp[k])} people</small></div></div>`;
+    }).join("")
+      : `<p class="db-empty">Appears once field reports with a known neighborhood are logged.</p>`;
+
+    // ---- 3 equity (tabs: race & ethnicity, barriers to care, health burden)
+    const pairs = (list) => list.map(([label, k]) => ({ label, a: wmean(D.visited, k), b: wmean(county, k) }));
+    const barriers = pairs([["Uninsured adults 18–64", "pct_uninsured"], ["Households with no car", "pct_no_vehicle"], ["Aged 65 or older", "pct_age_65_plus"], ["Limited English", "pct_limited_english"], ["Homes with no internet", "pct_no_internet"]]);
+    const burden = pairs([["Diabetes", "pct_diabetes"], ["High blood pressure", "pct_high_bp"], ["Asthma", "pct_asthma"], ["COPD", "pct_copd"], ["Trouble walking or climbing stairs", "pct_mobility_difficulty"]]);
+    const V = S.vAudit, vv = V && (V.comparison || []).find((r) => r.grp === "visited"), vc = V && (V.comparison || []).find((r) => r.grp === "county");
+    const raceKeys = [["Black residents", "pct_black", "black_pop"], ["Hispanic residents", "pct_hispanic", "hispanic_pop"], ["White residents", "pct_white", "white_pop"], ["Asian residents", "pct_asian", "asian_pop"]];
+    // share of people served, if each person's neighborhood mix applied (an estimate, labeled as one)
+    const served = (key) => { let s = 0, w = 0; ((V && V.per_tract) || []).forEach((t) => { const pop = num(t.total_pop), v = num(t[key]), p = num(t.patients); if (pop && v !== null && p) { s += (v / pop) * 100 * p; w += p; } }); return w ? s / w : null; };
+    let raceHtml;
+    if (vv && vc) {
+      const byNb = raceKeys.map(([label, k]) => ({ label, a: num(vv[k]), b: num(vc[k]) }));
+      const byServed = V.people_served ? raceKeys.map(([label, k, pk]) => ({ label, a: served(pk), b: num(vc[k]) })) : [];
+      raceHtml = `<div class="db-two"><div><h4>By neighborhood</h4>${cmpRows(byNb, "Neighborhoods visited", `All of ${C.name}`)}</div>
+        <div><h4>Weighted by people served</h4>${byServed.length ? cmpRows(byServed, "People served (estimated)", `All of ${C.name}`) : `<p class="db-empty">No patient counts yet.</p>`}</div></div>`;
+    } else if (S.vAuditState === "loading") raceHtml = "";
+    else if (S.vAuditState === "empty") raceHtml = `<p class="db-empty">No field reports are tied to a neighborhood yet.</p>`;
+    else if (S.vAuditState === "unavailable") raceHtml = `<p class="db-empty">Race and ethnicity data for this county could not be loaded.</p>`;
+    else raceHtml = `<p class="db-empty">Appears once field reports are logged.</p>`;
+    const eqTabs = [["race", "Race & ethnicity", raceHtml],
+      ["barriers", "Barriers to care", D.visited.length ? `${cmpRows(barriers, "Neighborhoods visited", `All of ${C.name}`)}` : `<p class="db-empty">Appears once field reports are logged.</p>`],
+      ["burden", "Health burden", D.visited.length ? `${cmpRows(burden, "Neighborhoods visited", `All of ${C.name}`)}` : `<p class="db-empty">Appears once field reports are logged.</p>`]];
+    const eqTab = S.dashEq || "race";
+    const equityHtml = `<div class="db-tabs" role="tablist">${eqTabs.map(([id, label]) => `<button type="button" role="tab" class="${id === eqTab ? "on" : ""}" data-eq="${id}">${label}</button>`).join("")}</div>
+      ${eqTabs.map(([id, , html]) => `<div class="db-tabpane" data-pane="${id}"${id === eqTab ? "" : " hidden"}>${html}</div>`).join("")}`;
+
+    // ---- 4 coverage
+    const covBars = [4, 3, 2, 1].map((k) => { const b = D.byQ[k]; const p = b.total ? (b.reached / b.total) * 100 : 0;
+      return `<div class="db-need"><div class="db-need-l">${qLabels[k]}</div><div class="db-need-track"><div class="db-need-fill" style="width:${Math.max(p, p ? 2 : 0)}%"></div></div><div class="db-need-v">${p.toFixed(0)}%<small>${b.reached} of ${fmtInt(b.total)} tracts</small></div></div>`; }).join("");
+    const coverageHtml = `<h4>Share of neighborhoods reached, by need</h4>${covBars}`;
+
+    // ---- 5 growth
+    const growthHtml = D.months.length ? `<div class="db-two"><div><h4>People served per month</h4>${colChart(D.months, "patients", fmtInt)}</div>
+      <div><h4>Neighborhoods reached, cumulative</h4>${colChart(D.months, "cumTracts", fmtInt)}</div></div>`
+      : `<p class="db-empty">No dated visits yet.</p>`;
+
+    // ---- effectiveness
+    const chip = (w) => { const s = String(w || "").toLowerCase(); return s.startsWith("y") ? `<span class="vchip ok">Worked</span>` : s.startsWith("n") ? `<span class="vchip bad">Did not work</span>` : s ? `<span class="vchip mid">Partly</span>` : ""; };
+    const effHtml = D.n ? `<div class="db-two"><div class="db-stats">
+        <div><b>${D.workedN ? pctS((D.workedYes / D.workedN) * 100, 0) : dash}</b><span>of rated visits worked well</span></div>
+        <div><b>${D.avgWorked !== null ? D.avgWorked.toFixed(0) : dash}</b><span>people per visit where it worked</span></div>
+        <div><b>${D.avgNot !== null ? D.avgNot.toFixed(0) : dash}</b><span>people per visit where it did not</span></div>
+        <div><b>${fmtInt(D.avoid)}</b><span>sites marked to avoid</span></div>
+        <div><b>${fmtInt(D.sites.length)}</b><span>different sites used</span></div>
+        <div><b>${fmtInt(D.workedN)}</b><span>visits rated</span></div></div>
+      <div><h4>Sites by people served</h4>${D.sites.slice(0, 7).map((s) => `<div class="db-site"><span class="db-sn">${esc(s.name)}</span><span>${chip(s.worked)}${s.avoid ? '<span class="vchip bad">Avoid</span>' : ""}</span><span class="db-sv2">${fmtInt(s.patients)}</span></div>`).join("")}</div></div>` : `<p class="db-empty">Appears once field reports are logged.</p>`;
+    const notesHtml = D.notes.length ? `<div class="db-notes">${D.notes.map((r) => `<div class="db-quote"><div class="db-qh">${esc(fmtDate(r.visit_date))} \u00b7 ${esc(r.site_name || "")}</div>${r.unmet_needs ? `<p><b>Unmet need.</b> ${esc(r.unmet_needs)}</p>` : ""}${r.access_problems ? `<p><b>Access problem.</b> ${esc(r.access_problems)}</p>` : ""}</div>`).join("")}</div>` : `<p class="db-empty">No notes on unmet needs or access problems yet.</p>`;
+
+    // ---- what we could not tell you
+    const limits = [
+      `People served is self-reported by the nurse in field reports (${fmtInt(D.withCount)} of ${fmtInt(D.n)} visits include a count). The van does not record who attends or their demographics.`,
+      `${fmtInt(D.located.length)} of ${fmtInt(D.n)} visits are tied to a neighborhood. Equity and coverage figures use only those.`,
+      "Neighborhood figures are census-tract estimates: health rates are CDC modeled estimates, race and income are ACS 2016–2020 samples with margins of error, and distances are straight-line to federally recognized sites.",
+      "Race and ethnicity describe the neighborhoods visited (and, weighted by people served, an estimate of attendees). The van does not record anyone's race, and Hispanic is an ethnicity that overlaps the race groups.",
+      "These numbers show where the van went and who lives there. They do not show health outcomes, and with no comparison group they cannot show that visits caused improvements.",
+      ...(C.notes || []),
+    ];
+
+    el.innerHTML = `<div class="db-head"><div><h2>Program dashboard</h2></div>
+        <div class="db-actions"><button type="button" class="btn ghost" id="db-copy">Copy summary</button><button type="button" class="btn ghost" id="db-print">Print</button></div></div>
+      <section class="db-summary"><h3>The case in brief</h3>${summaryHtml}</section>
+      <nav class="db-pills">${pillarHtml}</nav>
+      <nav class="db-nav" id="db-nav">${[["db-impact", "Impact"], ["db-fairness", "Fairness"], ["db-ops", "Operations"], ["db-limits", "Limits"]].map(([id, l]) => `<a href="#${id}" data-jump="${id}">${l}</a>`).join("")}</nav>
+      <div class="db-group" id="db-impact"><h2 class="db-gh">Impact</h2>
+        <div class="db-pair">
+          <section class="db-sec" id="db-reach"><div class="db-sh"><span>1</span><h3>Reaching people</h3></div>${reachHtml}</section>
+          <section class="db-sec" id="db-growth"><div class="db-sh"><span>2</span><h3>Growth</h3></div>${growthHtml}</section>
+        </div></div>
+      <div class="db-group" id="db-fairness"><h2 class="db-gh">Fairness</h2>
+        <div class="db-pair">
+          <section class="db-sec" id="db-targeting"><div class="db-sh"><span>3</span><h3>Going where the need is</h3></div>${targetingHtml}</section>
+          <section class="db-sec" id="db-coverage"><div class="db-sh"><span>4</span><h3>Covering the county</h3></div>${coverageHtml}</section>
+        </div>
+        <section class="db-sec" id="db-equity"><div class="db-sh"><span>5</span><h3>Equity: who lives where the van went</h3></div>${equityHtml}</section></div>
+      <div class="db-group" id="db-ops"><h2 class="db-gh">Operations</h2>
+        <div class="db-pair">
+          <section class="db-sec" id="db-effective"><div class="db-sh"><span>6</span><h3>Effectiveness</h3></div>${effHtml}</section>
+          <section class="db-sec"><div class="db-sh"><span>\u201c</span><h3>From the field</h3></div>${notesHtml}</section>
+        </div></div>
+      <section class="db-sec db-limits" id="db-limits"><div class="db-sh"><span>!</span><h3>What we could not tell you</h3></div><ul>${limits.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></section>`;
+    $("db-print").onclick = () => window.print();
+    el.querySelectorAll("[data-eq]").forEach((b) => { b.onclick = () => { S.dashEq = b.dataset.eq;
+      el.querySelectorAll("[data-eq]").forEach((x) => x.classList.toggle("on", x === b));
+      el.querySelectorAll("[data-pane]").forEach((p) => { p.hidden = p.dataset.pane !== b.dataset.eq; }); }; });
+    $("db-copy").onclick = async (e) => {
+      const b = e.currentTarget;
+      try { await navigator.clipboard.writeText(dashSummary(D).join(" ")); b.textContent = "Copied"; } catch { b.textContent = "Couldn't copy"; }
+      setTimeout(() => { b.textContent = "Copy summary"; }, 1500);
+    };
+    el.querySelectorAll("[data-jump]").forEach((a) => { a.onclick = (e) => { e.preventDefault(); const t = document.getElementById(a.dataset.jump); if (t) t.scrollIntoView({ behavior: "smooth", block: "start" }); }; });
+    el.querySelectorAll("[data-geo]").forEach((n) => { n.onclick = () => { setView("none"); selectTract(n.dataset.geo); }; });
+  }
+
+  // Race and ethnicity of the neighborhoods the van visited, from public ACS counts saved next to the page
+  // (counties/<fips>.race.json, scripts/export_race.py). Used only to report the outcome, never to plan.
+  async function loadVisitedAudit() {
+    const fips = C.fips;
+    const located = (S.reports || []).filter((r) => r.geo_id && String(r.geo_id).startsWith(fips));
+    if (!located.length) { S.vAudit = null; S.vAuditState = "idle"; renderDashboard(); return; }
+    try {
+      if (!S.raceFor || S.raceFor.fips !== fips) {
+        const r = await fetch(`counties/${encodeURIComponent(fips)}.race.json`, { cache: "no-cache" });
+        if (!r.ok) throw new Error(r.status);
+        S.raceFor = { fips, data: await r.json() };
+      }
+      if (fips !== C.fips) return;
+      const race = S.raceFor.data, per = {};
+      located.forEach((r) => { const t = per[r.geo_id] || (per[r.geo_id] = { geo_id: r.geo_id, visits: 0, patients: 0 }); t.visits++; t.patients += num(r.patients_seen) || 0; });
+      const per_tract = Object.values(per).filter((t) => race[t.geo_id]).map((t) => { const [tot, w, b, h, a] = race[t.geo_id];
+        return { ...t, total_pop: tot, white_pop: w, black_pop: b, hispanic_pop: h, asian_pop: a }; });
+      if (!per_tract.length) { S.vAudit = null; S.vAuditState = "empty"; renderDashboard(); return; }
+      const share = (rows, i) => { const s = rows.reduce((x, r) => x + r[i], 0), t = rows.reduce((x, r) => x + r[0], 0); return t ? 100 * s / t : null; };
+      const row = (grp, rows) => ({ grp, pct_white: share(rows, 1), pct_black: share(rows, 2), pct_hispanic: share(rows, 3), pct_asian: share(rows, 4) });
+      const vis = per_tract.map((t) => [t.total_pop, t.white_pop, t.black_pop, t.hispanic_pop, t.asian_pop]);
+      S.vAudit = { found: true, tracts_visited: per_tract.length, visits: per_tract.reduce((x, t) => x + t.visits, 0),
+        people_served: per_tract.reduce((x, t) => x + t.patients, 0), per_tract,
+        comparison: [row("visited", vis), row("county", Object.values(race))] };
+      S.vAuditState = "ok";
+    } catch (e) {
+      console.warn("Race data failed:", e);
+      S.vAuditState = "unavailable";
+    }
+    renderDashboard();
+  }
+
   function renderReport() {
     renderHandouts();
+    renderDashboard();
     const el = $("report-body"); if (!el) return;
     const d = reportData();
     const dot = $("report-dot"); if (dot) dot.hidden = !d || document.querySelector(".layout").dataset.view === "report";
@@ -1066,6 +1371,12 @@
     return `rgb(${c0.map((c, k) => Math.round(c + (c1[k] - c) * f)).join(",")})`;
   }
 
+  function hideSplash() {
+    const s = document.getElementById("splash"); if (!s) return;
+    s.classList.add("gone"); setTimeout(() => s.remove(), 500);
+  }
+  setTimeout(hideSplash, 10000);
+
   async function loadTracts() {
     const fips = C.fips;
     S.all = []; S.rank = {}; S.allState = "loading";
@@ -1091,6 +1402,8 @@
     if (S.selected) renderDetail();
     M.drawOutlines();
     M.drawVisits();
+    renderDashboard();
+    hideSplash();
   }
 
   // ------------------------------------------------------------------ past visits (field_reports)
@@ -1152,6 +1465,7 @@
       rows.sort((a, b) => String(b.visit_date).localeCompare(String(a.visit_date)) || (b.created_at || 0) - (a.created_at || 0));
       S.reports = rows;
       indexVisits();
+      loadVisitedAudit();
       S.reportsState = "ok";
     } catch (e) {
       if (fips !== C.fips) return;
@@ -1179,6 +1493,7 @@
   }
 
   function renderVisits() {
+    renderDashboard();
     const el = $("tl-visits");
     if (!el) return;
     $("visit-count").textContent = S.reports.length ? `(${S.reports.length})` : "";
@@ -1225,6 +1540,7 @@
     if (toggle && lay.dataset.view === v) v = "none";
     lay.dataset.view = v;
     { const dot = $("report-dot"); if (dot && v === "report") dot.hidden = true; }
+    if (v === "dashboard") renderDashboard();
     if (v !== "none" && document.body.classList.contains("rail-collapsed")) { document.body.classList.remove("rail-collapsed"); store.set("hvp.rail", "0"); }
     document.querySelectorAll("#rail [data-view]").forEach((b) => { const on = b.dataset.view === v; b.classList.toggle("on", on); b.setAttribute("aria-current", on ? "page" : "false"); });
     if (v === "places" || v === "visits") setTab(v);
