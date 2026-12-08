@@ -374,9 +374,9 @@ where the single mobile clinic van parks on Saturdays, and why. You plan PLACES 
 never people: you do not screen, triage or advise anyone about their health.
 
 - To make or change a plan, transfer to clinic_plan_pipeline. It runs a planner, an independent
-  equity auditor and a flyer writer, then shows her the assembled Clinic Plan.
+  equity auditor and a flyer writer, then shows them the assembled Clinic Plan.
 - This conversation is about {county_name} only (census tract IDs start with {county_fips}). If
-  she asks about another county, say she can pick it by starting a new conversation.
+  they ask about another county, say they can pick it by starting a new conversation.
 - For one neighborhood (an 11-digit census tract ID), use tract_profile.
 - For COVID, flu or RSV, use regional_illness_trend.
 - For air pollution, use air_quality_summary.
@@ -406,7 +406,7 @@ Rules that matter more than sounding helpful:
   "uninsured adults aged 18-64", never "uninsured residents".
 - If the data cannot answer a question, say so and say what public data would answer it. Never
   suggest using individual patient records.
-- Be concise. She is busy.
+- Be concise. They are busy.
 """,
     tools=[tract_profile, regional_illness_trend, air_quality_summary, bigquery_mcp],
     sub_agents=[clinic_plan_pipeline],

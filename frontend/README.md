@@ -1,6 +1,6 @@
 # Front end: Health Van Planner
 
-The nurse picks her county (one of six) when she starts a conversation; the session is created
+The nurse picks a county (one of six) when starting a conversation; the session is created
 with that county and the agent uses its dataset. A chat with the coordinator agent next to a Google Map. When the nurse picks a census tract
 (a stop card, a tract ID in the chat, or a click anywhere on the map), the map zooms to that
 tract's outline and a panel shows its numbers, its place in the plan, and parking candidates.

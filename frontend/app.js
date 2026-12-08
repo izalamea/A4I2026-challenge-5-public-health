@@ -9,7 +9,7 @@
  * (pick_stops, score_tracts, tract_profile, find_parking_sites) plus the planner's STOP_IDS line.
  * Tract outlines come from the Census Bureau's TIGERweb (2020 tracts).
  *
- * The nurse picks a county before her first message. The session is created with state
+ * The nurse picks a county before the first message. The session is created with state
  * {county_fips}, and the agent looks up that county's dataset (agent/clinic_planner/counties.py).
  * counties/<fips>.json holds what the map needs up front: center, bounds, clinics, an example tract
  * (written by scripts/export_counties.py).

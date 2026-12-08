@@ -12,7 +12,7 @@ original challenge brief is in [CHALLENGE.md](CHALLENGE.md).
 
 ## What the nurse gets
 
-- **Her county.** She picks it when she starts a conversation: Fulton GA (Atlanta), Cook IL
+- **Their county,** picked when they start a conversation: Fulton GA (Atlanta), Cook IL
   (Chicago), Harris TX (Houston), Travis TX (Austin), Santa Clara CA or the Bronx NY. Each has
   different data gaps, and the agents say which ones apply.
 - **A chat with the coordinator.** Ask "Plan next month's four Saturday stops", "Tell me about
