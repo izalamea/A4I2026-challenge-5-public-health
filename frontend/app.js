@@ -256,13 +256,14 @@
   function addStep(turn, author, html, longText) {
     turn.details.hidden = false;
     turn.count += 1;
-    turn.details.querySelector("summary").textContent = `Behind the scenes · ${turn.count} step${turn.count === 1 ? "" : "s"}`;
+    turn.details.querySelector("summary").textContent = `${turn.label || "Behind the scenes"} · ${turn.count} step${turn.count === 1 ? "" : "s"}`;
     const li = document.createElement("li");
     const body = longText
       ? `<details><summary>${html}</summary><pre>${esc(longText)}</pre></details>`
       : `<span>${html}</span>`;
     li.innerHTML = `<span class="agent ${esc(author)}">${esc(AGENT_NAMES[author] || author)}</span>${body}`;
     turn.steps.appendChild(li);
+    if (turn.follow && turn.details.open) turn.details.scrollTop = turn.details.scrollHeight;
   }
 
   // ------------------------------------------------------------------ event handling
@@ -564,11 +565,16 @@
     }
   }
 
+  // The plan runs outside the chat, so its trace (who handed off to whom, the tools they called,
+  // the auditor's verdicts) goes in the "See details" panel above the plan button, filling in live.
   function detachedTurn() {
     const wrap = document.createElement("div");
-    const details = document.createElement("details");
-    details.innerHTML = `<summary></summary><ol></ol>`;
-    return { wrap, details, steps: details.querySelector("ol"), count: 0 };
+    const details = $("plan-trace");
+    details.hidden = true;
+    details.querySelector("summary").textContent = "See details";
+    const steps = details.querySelector("ol");
+    steps.innerHTML = "";
+    return { wrap, details, steps, count: 0, label: "See details", follow: true };
   }
 
   async function runPlan() {
